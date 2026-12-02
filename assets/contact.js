@@ -44,9 +44,8 @@
         widgetId = window.turnstile.render(form.querySelector(".turnstile-box"), {
           sitekey: sitekey,
           execution: "execute",            // 送信ボタンを押したときに判定する
-          appearance: "interaction-only",  // 通常は何も表示しない（ごくまれに確認が出る）
           callback: function (token) { if (pendingToken) pendingToken.resolve(token); },
-          "error-callback": function () { if (pendingToken) pendingToken.reject(new Error("turnstile")); },
+          "error-callback": function (code) { if (pendingToken) pendingToken.reject(new Error("turnstile-" + code)); return true; },
         });
         resolve();
       };
@@ -58,17 +57,25 @@
     });
   }
 
+  // Turnstile の判定を受ける。失敗しても送信は止めない（トークンなしで送り、サーバー側で判断する）
+  let usedOnce = false;
   async function turnstileToken() {
     if (!turnstileReady) return "";
-    await turnstileReady;
-    const token = await new Promise(function (resolve, reject) {
-      pendingToken = { resolve: resolve, reject: reject };
-      window.turnstile.reset(widgetId);
-      window.turnstile.execute(widgetId);
-      setTimeout(function () { reject(new Error("turnstile-timeout")); }, 60000);
-    });
-    pendingToken = null;
-    return token;
+    try {
+      await turnstileReady;
+      const token = await new Promise(function (resolve, reject) {
+        pendingToken = { resolve: resolve, reject: reject };
+        if (usedOnce) window.turnstile.reset(widgetId); // トークンは1回しか使えないので、2回目以降は作り直す
+        window.turnstile.execute(widgetId);
+        setTimeout(function () { reject(new Error("turnstile-timeout")); }, 20000);
+      });
+      usedOnce = true;
+      return token;
+    } catch (err) {
+      return "";
+    } finally {
+      pendingToken = null;
+    }
   }
 
   function showError(message, field) {
@@ -118,15 +125,7 @@
     const f = form.elements;
     const email = f.email.value.trim();
     const ts = Date.now();
-    let token = "";
-    try {
-      token = await turnstileToken();
-    } catch (err) {
-      showError("確認に時間がかかっています。ページを再読み込みして、もう一度お試しください。");
-      button.disabled = false;
-      button.textContent = "送信する";
-      return;
-    }
+    const token = await turnstileToken();
     try {
       const payload = {
         company: f.company.value.trim(),
