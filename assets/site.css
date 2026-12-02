@@ -212,3 +212,6 @@ table.info th{background:#fafafa;width:24%;font-weight:700}
 .contact-form .btn-submit:disabled{opacity:.6;cursor:wait}
 .form-done{text-align:center;padding:24px 0}
 @media (max-width:600px){.contact-form .choices{grid-template-columns:1fr}}
+
+.contact-form .turnstile-box{display:flex;justify-content:center;margin:0 0 8px}
+.contact-form .turnstile-box:empty{display:none}

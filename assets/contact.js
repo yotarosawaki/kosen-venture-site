@@ -1,21 +1,26 @@
 // お問い合わせフォーム：入力チェックと送信（送信先は Google Apps Script のウェブアプリ）
 //
-// 人には見えない自動送信対策（判定はすべてサーバー側の contact.gs でも行う）
+// 人には見えない自動送信対策（判定はすべてサーバー側の contact.gs で行う）
 //  1. 見えない入力欄（website）に何か入っていたら自動送信
 //  2. ページを開いてから送信までが早すぎたら自動送信
-//  3. キー入力やタップが一度もなければ自動送信
-//  4. 送信のたびに、ブラウザで小さな計算（SHA-256 の計算くじ）を解かせる。
-//     人には一瞬で気づかないが、大量送信には手間がかかる
+//  3. 本物のキー入力やタップが一度もなければ自動送信（プログラムで作った操作は数えない）
+//  4. 送信のたびに、ブラウザで小さな計算（SHA-256 の計算くじ）を解かせる
+//  5. 自動操作ツールで動かしているブラウザの印（navigator.webdriver、HeadlessChrome）を送る
+//  6. Cloudflare Turnstile（人には見えないロボット判定）。サイトキーが設定されているときだけ使う
 (function () {
   "use strict";
   const form = document.getElementById("contact-form");
   if (!form) return;
 
   const startedAt = performance.now();
-  let interactions = 0;
+  const signals = { trusted: 0, untrusted: 0, keys: 0, pastes: 0 };
   ["keydown", "pointerdown", "input"].forEach(function (ev) {
-    form.addEventListener(ev, function () { interactions++; }, { passive: true });
+    form.addEventListener(ev, function (e) {
+      if (e.isTrusted) signals.trusted++; else signals.untrusted++;
+      if (ev === "keydown" && e.isTrusted) signals.keys++;
+    }, { passive: true });
   });
+  form.addEventListener("paste", function () { signals.pastes++; }, { passive: true });
 
   // ?type=intern などで種別を最初から選んでおく
   const preset = new URLSearchParams(location.search).get("type");
@@ -27,6 +32,44 @@
   const errorBox = form.querySelector(".form-error");
   const button = form.querySelector(".btn-submit");
   const done = document.querySelector(".form-done");
+
+  // ---- Cloudflare Turnstile（見えないモード）
+  const sitekey = form.dataset.turnstileSitekey;
+  let turnstileReady = null;
+  let widgetId = null;
+  let pendingToken = null;
+  if (sitekey) {
+    turnstileReady = new Promise(function (resolve, reject) {
+      window.onTurnstileLoad = function () {
+        widgetId = window.turnstile.render(form.querySelector(".turnstile-box"), {
+          sitekey: sitekey,
+          execution: "execute",            // 送信ボタンを押したときに判定する
+          appearance: "interaction-only",  // 通常は何も表示しない（ごくまれに確認が出る）
+          callback: function (token) { if (pendingToken) pendingToken.resolve(token); },
+          "error-callback": function () { if (pendingToken) pendingToken.reject(new Error("turnstile")); },
+        });
+        resolve();
+      };
+      const s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad";
+      s.async = true;
+      s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+
+  async function turnstileToken() {
+    if (!turnstileReady) return "";
+    await turnstileReady;
+    const token = await new Promise(function (resolve, reject) {
+      pendingToken = { resolve: resolve, reject: reject };
+      window.turnstile.reset(widgetId);
+      window.turnstile.execute(widgetId);
+      setTimeout(function () { reject(new Error("turnstile-timeout")); }, 60000);
+    });
+    pendingToken = null;
+    return token;
+  }
 
   function showError(message, field) {
     errorBox.textContent = message;
@@ -75,6 +118,15 @@
     const f = form.elements;
     const email = f.email.value.trim();
     const ts = Date.now();
+    let token = "";
+    try {
+      token = await turnstileToken();
+    } catch (err) {
+      showError("確認に時間がかかっています。ページを再読み込みして、もう一度お試しください。");
+      button.disabled = false;
+      button.textContent = "送信する";
+      return;
+    }
     try {
       const payload = {
         company: f.company.value.trim(),
@@ -84,7 +136,13 @@
         message: f.message.value.trim(),
         website: f.website.value,
         elapsed: Math.round(performance.now() - startedAt),
-        interactions: interactions,
+        interactions: signals.trusted,
+        untrusted: signals.untrusted,
+        keys: signals.keys,
+        pastes: signals.pastes,
+        webdriver: navigator.webdriver === true,
+        ua: navigator.userAgent,
+        turnstile: token,
         ts: ts,
         nonce: await solve(ts, email),
         page: location.href
